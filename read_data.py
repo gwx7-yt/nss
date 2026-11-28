@@ -1,4 +1,5 @@
 from datetime import date, datetime, timedelta
+import hmac
 import json
 import os
 import math
@@ -15,6 +16,7 @@ from psycopg2 import extras
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 import requests, certifi
+from requests.exceptions import SSLError, RequestException
 
 from authoritative_prices import AuthoritativePricePublisher
 
@@ -22,11 +24,35 @@ from authoritative_prices import AuthoritativePricePublisher
 
 from nepse import Nepse
 
+DEFAULT_ALLOWED_CORS_ORIGINS = [
+    "https://arthyq.com",
+    "https://www.arthyq.com",
+]
+
+
+def _get_allowed_cors_origins():
+    raw = os.environ.get("ALLOWED_CORS_ORIGINS", "").strip()
+    if not raw:
+        return list(DEFAULT_ALLOWED_CORS_ORIGINS)
+    return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
+
+def _allow_insecure_nepse_tls():
+    return os.environ.get("NEPSE_INSECURE_TLS", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _nepse_tls_verify():
+    if _allow_insecure_nepse_tls():
+        return False
+    custom_bundle = os.environ.get("NEPSE_CA_BUNDLE", "").strip()
+    return custom_bundle or certifi.where()
+
+
 app = Flask(__name__)
-CORS(app)
+CORS(app, resources={r"/*": {"origins": _get_allowed_cors_origins()}})
 
 nepse = Nepse()
-nepse.setTLSVerification(False)
+nepse.setTLSVerification(not _allow_insecure_nepse_tls())
 
 # The service-role credential stays exclusively in this server process.  The
 # publisher accepts no browser-provided prices and fails closed when unconfigured.
@@ -43,12 +69,15 @@ NEPSE_DEFAULT_HEADERS = {
     "Accept": "application/json, text/plain, */*",
 }
 CACHE_TTL_SECONDS = 15 * 60
+MARKET_CACHE_TTL_SECONDS = int(os.environ.get("MARKET_CACHE_TTL_SECONDS", "45"))
 RATE_LIMIT_MAX_REQUESTS = 30
+MARKET_RATE_LIMIT_MAX_REQUESTS = int(os.environ.get("MARKET_RATE_LIMIT_MAX_REQUESTS", "120"))
 RATE_LIMIT_WINDOW_SECONDS = 60
 _cache_lock = threading.Lock()
 _cache_store = {}
 _rate_limit_lock = threading.Lock()
 _rate_limit_bucket = {}
+_ohlc_file_lock = threading.Lock()
 
 routes = {
     "PriceVolume": "/PriceVolume",
@@ -61,14 +90,9 @@ routes = {
     "SecurityList": "/SecurityList",
     "AllStocks": "/AllStocks",
     "StockPrice": "/StockPrice",
-    "SimulateTrade": "/simulateTrade",
-    "CheckProfitLoss": "/checkProfitLoss",
     "SectorOverview": "/SectorOverview",
     "NepseIndex": "/api/nepse-index",
 }
-
-# In-memory storage for simulated trades
-simulated_trades = {}
 
 OHLC_HISTORY_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "ohlc_history.json")
   
@@ -90,21 +114,32 @@ def _safe_int(value, default=None):
         return default
 
 
-def _cache_get(key):
+def _cache_get(key, ttl_seconds=CACHE_TTL_SECONDS):
     now = time.time()
     with _cache_lock:
         entry = _cache_store.get(key)
         if not entry:
             return None
-        if now - entry["ts"] >= CACHE_TTL_SECONDS:
+        effective_ttl = entry.get("ttl", ttl_seconds)
+        if now - entry["ts"] >= effective_ttl:
             _cache_store.pop(key, None)
             return None
         return entry["value"]
 
 
-def _cache_set(key, value):
+def _cache_set(key, value, ttl_seconds=CACHE_TTL_SECONDS):
     with _cache_lock:
-        _cache_store[key] = {"ts": time.time(), "value": value}
+        _cache_store[key] = {"ts": time.time(), "ttl": ttl_seconds, "value": value}
+
+
+def _cached_market_call(cache_key, loader, ttl_seconds=None):
+    ttl = MARKET_CACHE_TTL_SECONDS if ttl_seconds is None else ttl_seconds
+    cached = _cache_get(cache_key, ttl_seconds=ttl)
+    if cached is not None:
+        return cached
+    value = loader()
+    _cache_set(cache_key, value, ttl_seconds=ttl)
+    return value
 
 
 def _safe_json_number(value):
@@ -212,10 +247,31 @@ def _get_ohlc_candles_for_symbol(symbol):
     return candles, message
 
 
-def _enforce_rate_limit(route_name):
-    client_ip = request.headers.get("X-Forwarded-For", request.remote_addr or "unknown")
-    if "," in client_ip:
-        client_ip = client_ip.split(",", 1)[0].strip()
+def _client_ip():
+    forwarded_for = request.headers.get("X-Forwarded-For", "").strip()
+    if forwarded_for:
+        # Use the rightmost proxy-appended hop rather than the leftmost client-spoofable value.
+        parts = [part.strip() for part in forwarded_for.split(",") if part.strip()]
+        if parts:
+            return parts[-1]
+    return request.remote_addr or "unknown"
+
+
+def _require_ohlc_admin_token():
+    expected = os.environ.get("ARTHYQ_OHLC_ADMIN_TOKEN", "").strip()
+    if not expected:
+        return jsonify({"error": "OHLC admin endpoint is disabled"}), 503
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        return jsonify({"error": "Unauthorized"}), 401
+    provided = auth_header[len("Bearer "):].strip()
+    if not provided or not hmac.compare_digest(provided, expected):
+        return jsonify({"error": "Unauthorized"}), 401
+    return None
+
+
+def _enforce_rate_limit(route_name, max_requests=RATE_LIMIT_MAX_REQUESTS):
+    client_ip = _client_ip()
 
     key = f"{route_name}:{client_ip}"
     now = time.time()
@@ -227,7 +283,7 @@ def _enforce_rate_limit(route_name):
             return None
 
         bucket["count"] += 1
-        if bucket["count"] > RATE_LIMIT_MAX_REQUESTS:
+        if bucket["count"] > max_requests:
             retry_after = max(1, int(RATE_LIMIT_WINDOW_SECONDS - (now - bucket["window_start"])))
             return jsonify({"error": "Rate limit exceeded", "retryAfter": retry_after}), 429
 
@@ -299,10 +355,6 @@ def _normalize_candle_row(raw):
         "volume": _safe_json_number(volume) or 0.0,
     }
 
-from requests.exceptions import SSLError, RequestException
-
-from requests.exceptions import SSLError, RequestException
-
 def _fetch_nepse_json(path):
     # Render can't resolve newweb.nepalstock.com.np in your case, so we skip it on purpose.
     bases = [
@@ -316,6 +368,7 @@ def _fetch_nepse_json(path):
         bases.insert(0, base_env)
 
     last_err = None
+    verify = _nepse_tls_verify()
 
     for base in bases:
         base = (base or "").strip().rstrip("/")
@@ -324,31 +377,16 @@ def _fetch_nepse_json(path):
 
         url = f"{base}{path}"
 
-        # Try verified first
         try:
             r = requests.get(
                 url,
                 headers=NEPSE_DEFAULT_HEADERS,
                 timeout=20,
-                verify=certifi.where(),
+                verify=verify,
             )
             r.raise_for_status()
             return r.json()
-        except SSLError:
-            # Fallback: match your nepse.setTLSVerification(False) behavior
-            try:
-                r = requests.get(
-                    url,
-                    headers=NEPSE_DEFAULT_HEADERS,
-                    timeout=20,
-                    verify=False,
-                )
-                r.raise_for_status()
-                return r.json()
-            except Exception as e:
-                last_err = e
-                continue
-        except RequestException as e:
+        except (SSLError, RequestException) as e:
             last_err = e
             continue
 
@@ -872,134 +910,174 @@ def authoritativePriceStatus():
 
 @app.route(routes["Summary"])
 def getSummary():
+    rate_limited = _enforce_rate_limit("summary", MARKET_RATE_LIMIT_MAX_REQUESTS)
+    if rate_limited:
+        return rate_limited
     return jsonify(_getSummary())
 
 
 def _getSummary():
-    response = {}
-    for obj in nepse.getSummary():
-        response[obj["detail"]] = obj["value"]
-    return response
+    def _load():
+        response = {}
+        for obj in nepse.getSummary():
+            response[obj["detail"]] = obj["value"]
+        return response
+
+    return _cached_market_call("market:summary", _load)
 
 
 @app.route(routes["IsNepseOpen"])
 def isNepseOpen():
-    return jsonify(nepse.isNepseOpen())
+    rate_limited = _enforce_rate_limit("is_nepse_open", MARKET_RATE_LIMIT_MAX_REQUESTS)
+    if rate_limited:
+        return rate_limited
+    return jsonify(_cached_market_call("market:is_nepse_open", nepse.isNepseOpen))
 
 
 @app.route(routes["TopGainers"])
 def getTopGainers():
-    return jsonify(nepse.getTopGainers())
+    rate_limited = _enforce_rate_limit("top_gainers", MARKET_RATE_LIMIT_MAX_REQUESTS)
+    if rate_limited:
+        return rate_limited
+    return jsonify(_cached_market_call("market:top_gainers", nepse.getTopGainers))
 
 
 @app.route(routes["TopLosers"])
 def getTopLosers():
-    return jsonify(nepse.getTopLosers())
+    rate_limited = _enforce_rate_limit("top_losers", MARKET_RATE_LIMIT_MAX_REQUESTS)
+    if rate_limited:
+        return rate_limited
+    return jsonify(_cached_market_call("market:top_losers", nepse.getTopLosers))
 
 
 @app.route(routes["LiveMarket"])
 def getLiveMarket():
-    return jsonify(nepse.getLiveMarket())
+    rate_limited = _enforce_rate_limit("live_market", MARKET_RATE_LIMIT_MAX_REQUESTS)
+    if rate_limited:
+        return rate_limited
+    return jsonify(_cached_market_call("market:live_market", nepse.getLiveMarket))
 
 
 @app.route(routes["CompanyList"])
 def getCompanyList():
-    return jsonify(nepse.getCompanyList())
+    rate_limited = _enforce_rate_limit("company_list", MARKET_RATE_LIMIT_MAX_REQUESTS)
+    if rate_limited:
+        return rate_limited
+    return jsonify(_cached_market_call("market:company_list", nepse.getCompanyList))
 
 
 @app.route(routes["SecurityList"])
 def getSecurityList():
-    return jsonify(nepse.getSecurityList())
+    rate_limited = _enforce_rate_limit("security_list", MARKET_RATE_LIMIT_MAX_REQUESTS)
+    if rate_limited:
+        return rate_limited
+    return jsonify(_cached_market_call("market:security_list", nepse.getSecurityList))
 
 
 @app.route(routes["PriceVolume"])
 def getPriceVolume():
-    return jsonify(nepse.getPriceVolume())
+    rate_limited = _enforce_rate_limit("price_volume", MARKET_RATE_LIMIT_MAX_REQUESTS)
+    if rate_limited:
+        return rate_limited
+    return jsonify(_cached_market_call("market:price_volume", nepse.getPriceVolume))
 
 
 @app.route(routes["SectorOverview"])
 def getSectorOverview():
-    companies = nepse.getCompanyList()
-    price_volume = {obj["symbol"]: obj for obj in nepse.getPriceVolume()}
-    sub_indices = {obj["index"]: obj for obj in nepse.getNepseSubIndices()}
+    rate_limited = _enforce_rate_limit("sector_overview", MARKET_RATE_LIMIT_MAX_REQUESTS)
+    if rate_limited:
+        return rate_limited
 
-    sector_mapper = {
-        "Commercial Banks": "Banking SubIndex",
-        "Development Banks": "Development Bank Index",
-        "Finance": "Finance Index",
-        "Hotels And Tourism": "Hotels And Tourism Index",
-        "Hydro Power": "HydroPower Index",
-        "Investment": "Investment Index",
-        "Life Insurance": "Life Insurance",
-        "Manufacturing And Processing": "Manufacturing And Processing",
-        "Microfinance": "Microfinance Index",
-        "Mutual Fund": "Mutual Fund",
-        "Non Life Insurance": "Non Life Insurance",
-        "Others": "Others Index",
-        "Tradings": "Trading Index",
-    }
+    def _build_sector_overview():
+        companies = _cached_market_call("market:company_list", nepse.getCompanyList)
+        price_volume = {
+            obj["symbol"]: obj
+            for obj in _cached_market_call("market:price_volume", nepse.getPriceVolume)
+            if obj.get("symbol")
+        }
+        sub_indices = {
+            obj["index"]: obj
+            for obj in _cached_market_call("market:sub_indices", nepse.getNepseSubIndices)
+            if obj.get("index")
+        }
 
-    sectors = {}
-    for company in companies:
-        symbol = company.get("symbol")
-        sector_name = company.get("sectorName", "Others")
-        if not symbol:
-            continue
+        sector_mapper = {
+            "Commercial Banks": "Banking SubIndex",
+            "Development Banks": "Development Bank Index",
+            "Finance": "Finance Index",
+            "Hotels And Tourism": "Hotels And Tourism Index",
+            "Hydro Power": "HydroPower Index",
+            "Investment": "Investment Index",
+            "Life Insurance": "Life Insurance",
+            "Manufacturing And Processing": "Manufacturing And Processing",
+            "Microfinance": "Microfinance Index",
+            "Mutual Fund": "Mutual Fund",
+            "Non Life Insurance": "Non Life Insurance",
+            "Others": "Others Index",
+            "Tradings": "Trading Index",
+        }
 
-        sector_info = sectors.setdefault(
-            sector_name,
-            {
-                "sectorName": sector_name,
-                "subIndex": sector_mapper.get(sector_name),
-                "subIndexData": {},
-                "totalTurnover": 0.0,
-                "totalTrades": 0,
-                "totalTradeQuantity": 0.0,
-                "companies": [],
-            },
-        )
+        sectors = {}
+        for company in companies:
+            symbol = company.get("symbol")
+            sector_name = company.get("sectorName", "Others")
+            if not symbol:
+                continue
 
-        price_info = price_volume.get(symbol, {})
-        turnover = _safe_float(price_info.get("turnover"), default=0.0) or 0.0
-        trades = _safe_int(price_info.get("totalTrades"), default=0) or 0
-        trade_quantity = price_info.get("totalTradedQuantity")
-        if trade_quantity is None:
-            trade_quantity = price_info.get("totalTradeQuantity")
-        trade_quantity_value = _safe_float(trade_quantity, default=0.0) or 0.0
+            sector_info = sectors.setdefault(
+                sector_name,
+                {
+                    "sectorName": sector_name,
+                    "subIndex": sector_mapper.get(sector_name),
+                    "subIndexData": {},
+                    "totalTurnover": 0.0,
+                    "totalTrades": 0,
+                    "totalTradeQuantity": 0.0,
+                    "companies": [],
+                },
+            )
 
-        sector_info["totalTurnover"] += turnover
-        sector_info["totalTrades"] += trades
-        sector_info["totalTradeQuantity"] += trade_quantity_value
+            price_info = price_volume.get(symbol, {})
+            turnover = _safe_float(price_info.get("turnover"), default=0.0) or 0.0
+            trades = _safe_int(price_info.get("totalTrades"), default=0) or 0
+            trade_quantity = price_info.get("totalTradedQuantity")
+            if trade_quantity is None:
+                trade_quantity = price_info.get("totalTradeQuantity")
+            trade_quantity_value = _safe_float(trade_quantity, default=0.0) or 0.0
 
-        sector_info["companies"].append(
-            {
-                "symbol": symbol,
-                "companyName": company.get("companyName"),
-                "sectorName": sector_name,
-                "lastTradedPrice": _safe_float(price_info.get("lastTradedPrice")),
-                "pointChange": _safe_float(price_info.get("pointChange")),
-                "percentageChange": _safe_float(price_info.get("percentageChange")),
-            }
-        )
+            sector_info["totalTurnover"] += turnover
+            sector_info["totalTrades"] += trades
+            sector_info["totalTradeQuantity"] += trade_quantity_value
 
-    for sector_name, info in sectors.items():
-        index_name = info["subIndex"]
-        if index_name:
-            index_data = sub_indices.get(index_name, {})
-            if index_data:
-                info["subIndexData"] = {
-                    "currentValue": _safe_float(index_data.get("currentValue")),
-                    "pointChange": _safe_float(index_data.get("pointChange")),
-                    "percentageChange": _safe_float(index_data.get("percentageChange")),
+            sector_info["companies"].append(
+                {
+                    "symbol": symbol,
+                    "companyName": company.get("companyName"),
+                    "sectorName": sector_name,
+                    "lastTradedPrice": _safe_float(price_info.get("lastTradedPrice")),
+                    "pointChange": _safe_float(price_info.get("pointChange")),
+                    "percentageChange": _safe_float(price_info.get("percentageChange")),
                 }
-        info["companies"].sort(key=lambda company: company["symbol"])
+            )
 
-    response = {
-        "updatedAt": datetime.utcnow().isoformat() + "Z",
-        "sectors": sorted(sectors.values(), key=lambda item: item["sectorName"]),
-    }
+        for sector_name, info in sectors.items():
+            index_name = info["subIndex"]
+            if index_name:
+                index_data = sub_indices.get(index_name, {})
+                if index_data:
+                    info["subIndexData"] = {
+                        "currentValue": _safe_float(index_data.get("currentValue")),
+                        "pointChange": _safe_float(index_data.get("pointChange")),
+                        "percentageChange": _safe_float(index_data.get("percentageChange")),
+                    }
+            info["companies"].sort(key=lambda company: company["symbol"])
 
-    return jsonify(response)
+        return {
+            "updatedAt": datetime.utcnow().isoformat() + "Z",
+            "sectors": sorted(sectors.values(), key=lambda item: item["sectorName"]),
+        }
+
+    return jsonify(_cached_market_call("market:sector_overview", _build_sector_overview))
 
 
 @app.route(routes["NepseIndex"])
@@ -1075,137 +1153,62 @@ def get_ta_indicators():
 
 @app.route(routes["AllStocks"])
 def getAllStocks():
-    company_list = nepse.getCompanyList()
-    all_stocks = []
+    rate_limited = _enforce_rate_limit("all_stocks", MARKET_RATE_LIMIT_MAX_REQUESTS)
+    if rate_limited:
+        return rate_limited
 
-    price_data = nepse.getPriceVolume()
-    price_df = pd.DataFrame(price_data)
-    if price_df.empty or "symbol" not in price_df.columns:
-        return jsonify(all_stocks)
-
-    for company in company_list:
-        try:
-            symbol = company["symbol"]
-            row = price_df[price_df["symbol"].str.upper() == symbol.upper()]
-            if row.empty:
+    def _build_all_stocks():
+        company_list = _cached_market_call("market:company_list", nepse.getCompanyList)
+        price_data = _cached_market_call("market:price_volume", nepse.getPriceVolume)
+        price_by_symbol = {
+            str(row.get("symbol", "")).upper(): row
+            for row in (price_data or [])
+            if isinstance(row, dict) and row.get("symbol")
+        }
+        all_stocks = []
+        for company in company_list or []:
+            try:
+                symbol = company["symbol"]
+                row = price_by_symbol.get(str(symbol).upper())
+                if not row:
+                    continue
+                price = _safe_float(row.get("lastTradedPrice"))
+                change = _safe_float(row.get("percentageChange"))
+                if price is None or change is None:
+                    continue
+                all_stocks.append({"symbol": symbol, "price": price, "changePercent": change})
+            except Exception as e:
+                print(f"Error fetching data for {company.get('symbol')}: {str(e)}")
                 continue
+        return all_stocks
 
-            price = float(row["lastTradedPrice"].values[0])
-            change = float(row["percentageChange"].values[0])
-
-            stock_info = {"symbol": symbol, "price": price, "changePercent": change}
-            all_stocks.append(stock_info)
-
-        except Exception as e:
-            print(f"Error fetching data for {company.get('symbol')}: {str(e)}")
-            continue
-
-    return jsonify(all_stocks)
+    return jsonify(_cached_market_call("market:all_stocks", _build_all_stocks))
 
 
 @app.route(routes["StockPrice"])
 def getStockPrice():
-    symbol = request.args.get("symbol")
+    rate_limited = _enforce_rate_limit("stock_price", MARKET_RATE_LIMIT_MAX_REQUESTS)
+    if rate_limited:
+        return rate_limited
+
+    symbol = (request.args.get("symbol") or "").strip()
     if not symbol:
         return jsonify({"error": "Symbol not provided"}), 400
 
     try:
-        price_data = nepse.getPriceVolume()
-        df = pd.DataFrame(price_data)
-        row = df[df["symbol"].str.upper() == symbol.upper()]
+        price_data = _cached_market_call("market:price_volume", nepse.getPriceVolume)
+        target = symbol.upper()
+        for row in price_data or []:
+            if isinstance(row, dict) and str(row.get("symbol", "")).upper() == target:
+                price = _safe_float(row.get("lastTradedPrice"))
+                if price is None:
+                    break
+                return jsonify({"symbol": target, "price": price})
 
-        if row.empty:
-            return jsonify({"error": "Stock not found"}), 404
-
-        price = float(row["lastTradedPrice"].values[0])
-        return jsonify({"symbol": symbol.upper(), "price": price})
+        return jsonify({"error": "Stock not found"}), 404
 
     except Exception as e:
         print(f"Error fetching stock price for {symbol}: {str(e)}")
-        return jsonify({"error": "Internal server error"}), 500
-
-
-@app.route(routes["SimulateTrade"], methods=["POST"])
-def simulateTrade():
-    data = request.json or {}
-    symbol = data.get("symbol")
-    credits = data.get("credits")
-
-    if not symbol or credits is None:
-        return jsonify({"error": "Symbol and credits are required"}), 400
-
-    try:
-        price_data = nepse.getPriceVolume()
-        df = pd.DataFrame(price_data)
-        row = df[df["symbol"].str.upper() == symbol.upper()]
-
-        if row.empty:
-            return jsonify({"error": "Stock not found"}), 404
-
-        price = float(row["lastTradedPrice"].values[0])
-        if price <= 0:
-            return jsonify({"error": "Invalid stock price"}), 422
-        shares = float(credits) / price
-
-        simulated_trades[symbol.upper()] = {
-            "symbol": symbol.upper(),
-            "credits": credits,
-            "shares": shares,
-            "price": price,
-            "timestamp": datetime.now(),
-        }
-
-        return jsonify(
-            {
-                "symbol": symbol.upper(),
-                "creditsUsed": credits,
-                "sharesBought": shares,
-                "priceAtPurchase": price,
-            }
-        )
-
-    except Exception as e:
-        print(f"Error simulating trade for {symbol}: {str(e)}")
-        return jsonify({"error": "Internal server error"}), 500
-
-
-@app.route(routes["CheckProfitLoss"], methods=["GET"])
-def checkProfitLoss():
-    symbol = request.args.get("symbol")
-    if not symbol:
-        return jsonify({"error": "Symbol is required"}), 400
-
-    trade = simulated_trades.get(symbol.upper())
-    if not trade:
-        return jsonify({"error": "No simulated trade found for this symbol"}), 404
-
-    try:
-        price_data = nepse.getPriceVolume()
-        df = pd.DataFrame(price_data)
-        row = df[df["symbol"].str.upper() == symbol.upper()]
-
-        if row.empty:
-            return jsonify({"error": "Stock not found"}), 404
-
-        current_price = float(row["lastTradedPrice"].values[0])
-        profit_loss = (current_price - trade["price"]) * trade["shares"]
-        if trade["price"]:
-            profit_loss_percentage = ((current_price - trade["price"]) / trade["price"]) * 100
-        else:
-            profit_loss_percentage = None
-
-        return jsonify(
-            {
-                "symbol": symbol.upper(),
-                "priceAtPurchase": trade["price"],
-                "currentPrice": current_price,
-                "profitLoss": profit_loss,
-                "profitLossPercentage": profit_loss_percentage,
-            }
-        )
-
-    except Exception as e:
-        print(f"Error checking profit/loss for {symbol}: {str(e)}")
         return jsonify({"error": "Internal server error"}), 500
 
 
@@ -1220,68 +1223,80 @@ def _parse_date(value):
 
 @app.route("/api/ohlc/refresh", methods=["GET", "POST"])
 def ohlc_refresh_now():
+    if request.method != "POST":
+        return jsonify({"error": "Method not allowed"}), 405
+    auth_error = _require_ohlc_admin_token()
+    if auth_error:
+        return auth_error
     ensure_ohlc_table()
     result = refresh_daily_ohlc()
     return jsonify(result)
 
 
-@app.route("/api/ohlc/snapshot", methods=["POST"])
+@app.route("/api/ohlc/snapshot", methods=["GET", "POST"])
 def ohlc_snapshot():
+    if request.method != "POST":
+        return jsonify({"error": "Method not allowed"}), 405
+    auth_error = _require_ohlc_admin_token()
+    if auth_error:
+        return auth_error
+
     today_str = date.today().isoformat()
-    _ensure_ohlc_history_store()
-    payload, _ = _load_ohlc_history()
-    symbols = payload.get("symbols", {})
-    if not isinstance(symbols, dict):
-        symbols = {}
-        payload["symbols"] = symbols
+    with _ohlc_file_lock:
+        _ensure_ohlc_history_store()
+        payload, _ = _load_ohlc_history()
+        symbols = payload.get("symbols", {})
+        if not isinstance(symbols, dict):
+            symbols = {}
+            payload["symbols"] = symbols
 
-    updated_symbols = set()
-    for row in nepse.getPriceVolume():
-        symbol = str(row.get("symbol", "")).upper()
-        if not symbol:
-            continue
+        updated_symbols = set()
+        for row in nepse.getPriceVolume():
+            symbol = str(row.get("symbol", "")).upper()
+            if not symbol:
+                continue
 
-        open_price = _safe_float(row.get("openPrice"))
-        high_price = _safe_float(row.get("highPrice"))
-        low_price = _safe_float(row.get("lowPrice"))
-        close_price = _safe_float(row.get("lastTradedPrice"))
+            open_price = _safe_float(row.get("openPrice"))
+            high_price = _safe_float(row.get("highPrice"))
+            low_price = _safe_float(row.get("lowPrice"))
+            close_price = _safe_float(row.get("lastTradedPrice"))
 
-        volume_value = row.get("lastTradedVolume")
-        if volume_value is None:
-            volume_value = row.get("totalTradeQuantity")
-        volume = _safe_float(volume_value)
+            volume_value = row.get("lastTradedVolume")
+            if volume_value is None:
+                volume_value = row.get("totalTradeQuantity")
+            volume = _safe_float(volume_value)
 
-        if None in (open_price, high_price, low_price, close_price):
-            continue
+            if None in (open_price, high_price, low_price, close_price):
+                continue
 
-        new_entry = {
-            "date": today_str,
-            "open": open_price,
-            "high": high_price,
-            "low": low_price,
-            "close": close_price,
-            "volume": volume or 0.0,
-        }
+            new_entry = {
+                "date": today_str,
+                "open": open_price,
+                "high": high_price,
+                "low": low_price,
+                "close": close_price,
+                "volume": volume or 0.0,
+            }
 
-        candles = symbols.setdefault(symbol, [])
-        if not isinstance(candles, list):
-            candles = []
-            symbols[symbol] = candles
+            candles = symbols.setdefault(symbol, [])
+            if not isinstance(candles, list):
+                candles = []
+                symbols[symbol] = candles
 
-        replaced = False
-        for idx, candle in enumerate(candles):
-            if candle.get("date") == today_str:
-                candles[idx] = new_entry
-                replaced = True
-                break
-        if not replaced:
-            candles.append(new_entry)
+            replaced = False
+            for idx, candle in enumerate(candles):
+                if candle.get("date") == today_str:
+                    candles[idx] = new_entry
+                    replaced = True
+                    break
+            if not replaced:
+                candles.append(new_entry)
 
-        candles.sort(key=lambda item: item.get("date") or "")
-        updated_symbols.add(symbol)
+            candles.sort(key=lambda item: item.get("date") or "")
+            updated_symbols.add(symbol)
 
-    payload["updatedAt"] = datetime.utcnow().isoformat() + "Z"
-    _save_ohlc_history(payload)
+        payload["updatedAt"] = datetime.utcnow().isoformat() + "Z"
+        _save_ohlc_history(payload)
 
     return jsonify({"symbolsUpdated": len(updated_symbols), "date": today_str})
 
@@ -1427,61 +1442,17 @@ def get_ohlc_symbols():
     return jsonify([row["symbol"] for row in rows])
 
 
-@app.route("/get_user")
-def get_user():
-    username = request.args.get("username")
-    if not username:
-        return jsonify({"error": "Username not provided"}), 400
-
-    try:
-        conn = get_db_connection()
-        cursor = conn.cursor(cursor_factory=extras.RealDictCursor)
-        cursor.execute(
-            "SELECT id, username, credits FROM users WHERE username = %s",
-            (username,),
-        )
-        user = cursor.fetchone()
-        conn.close()
-
-        if user:
-            return jsonify(
-                {"id": user["id"], "username": user["username"], "credits": user["credits"]}
-            )
-        return jsonify({"error": "User not found"}), 404
-
-    except psycopg2.errors.UndefinedTable:
-        # Users table not migrated to Postgres yet
-        return jsonify({"error": "users table not found in Postgres yet"}), 501
-
-    except Exception as e:
-        print(f"Error fetching user data: {str(e)}")
-        return jsonify({"error": "Internal server error"}), 500
-
-import socket
-from urllib.parse import urlparse
-
-@app.route("/debug/dns")
-def debug_dns():
-    host = urlparse(NEPSE_BASE).netloc or NEPSE_BASE.replace("https://", "").replace("http://", "")
-    host = host.strip().rstrip("/")
-    try:
-        infos = socket.getaddrinfo(host, 443)
-        ips = sorted({info[4][0] for info in infos})
-        return jsonify({"host": host, "resolved": True, "ips": ips, "nepse_base_repr": repr(NEPSE_BASE)})
-    except Exception as e:
-        return jsonify({"host": host, "resolved": False, "error": str(e), "nepse_base_repr": repr(NEPSE_BASE)}), 500
-
 # Ensure table on startup too (safe, but ensure_ohlc_table is the real safety net)
-try:
-    init_db()
-except Exception as e:
-    print("init_db failed at startup:", str(e))
+if os.environ.get("ARTHYQ_SKIP_STARTUP_TASKS") != "1":
+    try:
+        init_db()
+    except Exception as e:
+        print("init_db failed at startup:", str(e))
 
-# Every Gunicorn worker imports this module. A host-wide file lock elects exactly
-# one worker as publisher; the other workers remain HTTP-only standbys.
-authoritative_price_publisher.start()
+    # Every Gunicorn worker imports this module. A host-wide file lock elects exactly
+    # one worker as publisher; the other workers remain HTTP-only standbys.
+    authoritative_price_publisher.start()
 
 
 if __name__ == "__main__":
     app.run(debug=os.environ.get("FLASK_DEBUG") == "1", host="0.0.0.0", port=8000)
-    import socket
