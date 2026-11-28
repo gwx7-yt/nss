@@ -92,6 +92,7 @@ routes = {
     "StockPrice": "/StockPrice",
     "SectorOverview": "/SectorOverview",
     "NepseIndex": "/api/nepse-index",
+    "NepseIndexGraph": "/api/nepse-index-graph",
 }
 
 OHLC_HISTORY_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "ohlc_history.json")
@@ -1097,6 +1098,25 @@ def getNepseIndexProxy():
         return jsonify(payload)
     except Exception as exc:
         return jsonify({"error": "Unable to fetch NEPSE index", "details": str(exc)}), 502
+
+
+@app.route(routes["NepseIndexGraph"])
+def getNepseIndexGraphProxy():
+    rate_limited = _enforce_rate_limit("nepse_index_graph")
+    if rate_limited:
+        return rate_limited
+
+    cache_key = "nepse_index_graph"
+    cached = _cache_get(cache_key, ttl_seconds=MARKET_CACHE_TTL_SECONDS)
+    if cached is not None:
+        return jsonify(cached)
+
+    try:
+        payload = nepse.getDailyNepseIndexGraph()
+        _cache_set(cache_key, payload)
+        return jsonify(payload)
+    except Exception as exc:
+        return jsonify({"error": "Unable to fetch NEPSE index graph", "details": str(exc)}), 502
 
 
 
