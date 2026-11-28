@@ -1100,6 +1100,37 @@ def getNepseIndexProxy():
         return jsonify({"error": "Unable to fetch NEPSE index", "details": str(exc)}), 502
 
 
+def _fetch_nepse_index_graph_npt():
+    """Fetch NEPSE intraday index graph using Nepal time (UTC+5:45) with bounded retries.
+
+    Upstream NepseUnofficialApi.getPOSTPayloadID() uses server-local date.today().day (UTC on Render)
+    and recurses infinitely on 401 NepseTokenExpired, which hangs Gunicorn workers between
+    00:00 and 05:45 NPT. Computing the payload ID in NPT and capping retries avoids both bugs.
+    """
+    npt_day = (datetime.utcnow() + timedelta(hours=5, minutes=45)).day
+    url = nepse.get_full_url(api_url="/api/nots/graph/index/58")
+    for attempt in range(2):
+        headers = nepse.getAuthorizationHeaders()
+        dummy_id = nepse.getDummyID()
+        e = nepse.getDummyData()[dummy_id] + dummy_id + 2 * npt_day
+        salts = nepse.token_manager.salts
+        salt_idx = 3 if (e % 10) < 5 else 1
+        payload_id = e + salts[salt_idx] * npt_day - salts[salt_idx - 1]
+        response = nepse.client.post(
+            url,
+            headers=headers,
+            data=json.dumps({"id": payload_id}),
+            timeout=10.0,
+        )
+        if 200 <= response.status_code < 300:
+            return response.json()
+        if response.status_code == 401 and attempt == 0:
+            nepse.token_manager.update()
+            continue
+        raise RuntimeError(f"NEPSE graph upstream returned HTTP {response.status_code}")
+    raise RuntimeError("NEPSE graph upstream failed after retry")
+
+
 @app.route(routes["NepseIndexGraph"])
 def getNepseIndexGraphProxy():
     rate_limited = _enforce_rate_limit("nepse_index_graph")
@@ -1112,7 +1143,7 @@ def getNepseIndexGraphProxy():
         return jsonify(cached)
 
     try:
-        payload = nepse.getDailyNepseIndexGraph()
+        payload = _fetch_nepse_index_graph_npt()
         _cache_set(cache_key, payload)
         return jsonify(payload)
     except Exception as exc:
