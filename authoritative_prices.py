@@ -5,10 +5,15 @@ does not expose a function that accepts caller-supplied price rows.
 """
 
 from datetime import datetime, timezone
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows fallback
+    fcntl = None
+    import msvcrt
 import logging
 import math
 import os
+import tempfile
 import threading
 import time
 
@@ -18,7 +23,7 @@ import requests
 LOGGER = logging.getLogger(__name__)
 PUBLISH_INTERVAL_SECONDS = 120
 SOURCE = "render-nepse-feed"
-DEFAULT_LOCK_PATH = "/tmp/arthyq-authoritative-price-publisher.lock"
+DEFAULT_LOCK_PATH = os.path.join(tempfile.gettempdir(), "arthyq-authoritative-price-publisher.lock")
 
 
 def _market_is_open(status):
@@ -89,8 +94,12 @@ class AuthoritativePricePublisher:
         )
         lock_file = open(lock_path, "a+", encoding="utf-8")
         try:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            if fcntl is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+        except (BlockingIOError, OSError):
             lock_file.close()
             return False
         # Keeping the descriptor open retains the exclusive lock for this

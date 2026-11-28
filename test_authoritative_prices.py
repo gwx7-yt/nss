@@ -77,6 +77,8 @@ class PublisherTests(unittest.TestCase):
                 self.assertFalse(standby.start())
                 self.assertEqual(standby.last_result, "standby_worker")
                 self.assertEqual(thread_class.call_count, 1)
+                if leader._leader_lock_file:
+                    leader._leader_lock_file.close()
 
     def test_invalid_prices_are_skipped(self):
         stocks = [
